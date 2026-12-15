@@ -1,0 +1,12 @@
+{
+    "name": "AssetAtlas.Bridge.Editor",
+    "rootNamespace": "AssetAtlas.Bridge",
+    "references": [],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "autoReferenced": false,
+    "noEngineReferences": false
+}

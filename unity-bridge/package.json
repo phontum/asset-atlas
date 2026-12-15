@@ -1,0 +1,11 @@
+{
+  "name": "com.assetatlas.bridge",
+  "version": "0.1.0",
+  "displayName": "Asset Atlas Bridge",
+  "description": "Editor-only. Builds HDRP, URP or Built-in materials and prefabs for meshes that Asset Atlas exports from Fab packs (*.atlas.json).",
+  "unity": "6000.0",
+  "license": "MIT",
+  "dependencies": {
+    "com.unity.cloud.gltfast": "6.22.0"
+  }
+}

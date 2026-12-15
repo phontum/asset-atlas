@@ -33,6 +33,9 @@ pub struct AssetManifest {
     pub download_size: u64,
     pub files: Vec<ManifestFile>,
     pub chunk_sha: HashMap<String, String>,
+    /// Compressed (on-the-wire) size of each chunk, by GUID. Used to show what a selection costs to
+    /// download before downloading it.
+    pub chunk_size: HashMap<String, u64>,
 }
 
 impl AssetManifest {
@@ -138,6 +141,11 @@ pub fn to_asset_manifest(m: &DownloadManifest) -> Result<AssetManifest, AppError
             .unwrap_or_default()
             .into_iter()
             .map(|(k, v)| (k, v.to_lowercase()))
+            .collect(),
+        chunk_size: m
+            .chunk_filesize_list
+            .iter()
+            .map(|(k, v)| (k.clone(), u64::try_from(*v).unwrap_or(u64::MAX)))
             .collect(),
     })
 }
@@ -275,6 +283,8 @@ mod tests {
         assert_eq!(a.chunk_sha.get("G1"), Some(&"11".repeat(20)));
         assert_eq!(a.total_size(), 17);
         assert_eq!(a.download_size, 1234);
+        assert_eq!(a.chunk_size.get("G1"), Some(&1000));
+        assert_eq!(a.chunk_size.get("G2"), Some(&234));
     }
 
     #[test]

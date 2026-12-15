@@ -3,6 +3,7 @@ name = "fab-multi-downloader"
 version = "0.7.1"
 license = "MIT"
 edition = "2024"
+default-run = "fab-multi-downloader"
 
 [lib]
 name = "fab_multi_downloader_lib"
@@ -34,6 +35,7 @@ md-5 = "0.10"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 tauri-plugin-opener = "2"
 base64 = "0.22"
+uasset = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "exr"] }
 
 [dev-dependencies]

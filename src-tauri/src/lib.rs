@@ -1,6 +1,8 @@
 pub mod add;
 pub mod auth;
+pub mod chunkstore;
 pub mod config;
+pub mod convert;
 pub mod copy;
 pub mod download;
 pub mod error;
@@ -10,12 +12,14 @@ pub mod index;
 pub mod library;
 pub mod manifest;
 pub mod normals;
+pub mod pack;
 pub mod platform;
 pub mod projects;
 pub mod search;
 pub mod sizes;
 pub mod sources;
 pub mod state;
+pub mod unity;
 pub mod vault;
 pub mod verify;
 
