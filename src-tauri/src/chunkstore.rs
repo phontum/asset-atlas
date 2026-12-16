@@ -3,16 +3,14 @@
 use crate::download::ChunkSource;
 use crate::error::AppError;
 use futures::future::{BoxFuture, FutureExt};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub struct DiskChunkSource {
     inner: Arc<dyn ChunkSource>,
     dir: PathBuf,
-    /// Chunks served from disk in this run. A second request for one means the copy on disk
-    /// failed verification, so it's fetched again and replaced.
-    served: Mutex<HashSet<String>>,
+    /// Checks a copy on disk before it's served (its own header SHA1); a bad copy is replaced.
+    intact: fn(&[u8]) -> bool,
 }
 
 /// The chunk GUID in a chunk URL (`…/ChunksV4/03/000000000000ABCD_<GUID>.chunk?token`).
@@ -25,11 +23,16 @@ pub fn guid_of(url: &str) -> Option<&str> {
 
 impl DiskChunkSource {
     pub fn new(inner: Arc<dyn ChunkSource>, dir: PathBuf) -> Self {
-        DiskChunkSource {
-            inner,
-            dir,
-            served: Mutex::new(HashSet::new()),
-        }
+        Self::with_check(inner, dir, crate::download::chunk_intact)
+    }
+
+    /// Like `new`, with another integrity check (tests use plain bytes, not real chunks).
+    pub fn with_check(
+        inner: Arc<dyn ChunkSource>,
+        dir: PathBuf,
+        intact: fn(&[u8]) -> bool,
+    ) -> Self {
+        DiskChunkSource { inner, dir, intact }
     }
 
     fn path(&self, guid: &str) -> PathBuf {
@@ -49,8 +52,9 @@ impl ChunkSource for DiskChunkSource {
                 return self.inner.fetch(url).await;
             };
             let path = self.path(guid);
-            let first_time = self.served.lock().unwrap().insert(guid.to_string());
-            if first_time && let Ok(buf) = tokio::fs::read(&path).await {
+            if let Ok(buf) = tokio::fs::read(&path).await
+                && (self.intact)(&buf)
+            {
                 // Touch, so eviction keeps recently used chunks.
                 let _ = std::fs::File::options()
                     .append(true)
@@ -137,22 +141,35 @@ mod tests {
         assert_eq!(guid_of("https://cdn/x.png"), None);
     }
 
+    /// In tests a "chunk" is intact unless it's the word "bad".
+    fn intact(b: &[u8]) -> bool {
+        b != b"bad"
+    }
+
     #[tokio::test]
-    async fn second_run_reads_from_disk_and_retry_refetches() {
+    async fn reuses_intact_copies_and_replaces_bad_ones() {
         let dir = tempfile::tempdir().unwrap();
         let net = Arc::new(Counting(AtomicUsize::new(0)));
-        let a = DiskChunkSource::new(net.clone(), dir.path().into());
+        let a = DiskChunkSource::with_check(net.clone(), dir.path().into(), intact);
         a.fetch(URL).await.unwrap();
         assert!(a.contains("0a1b2c3d"));
-        let b = DiskChunkSource::new(net.clone(), dir.path().into());
-        assert_eq!(b.fetch(URL).await.unwrap(), URL.as_bytes());
+        // Read again in the same session (header read, then the full download): from disk.
+        assert_eq!(a.fetch(URL).await.unwrap(), URL.as_bytes());
+        assert_eq!(a.fetch(URL).await.unwrap(), URL.as_bytes());
         assert_eq!(net.0.load(Ordering::SeqCst), 1, "served from disk");
-        b.fetch(URL).await.unwrap();
+        // A corrupt copy on disk is fetched again and replaced.
+        std::fs::write(dir.path().join("0A1B2C3D.chunk"), b"bad").unwrap();
+        assert_eq!(a.fetch(URL).await.unwrap(), URL.as_bytes());
+        assert_eq!(net.0.load(Ordering::SeqCst), 2);
         assert_eq!(
-            net.0.load(Ordering::SeqCst),
-            2,
-            "a retry bypasses the disk copy"
+            std::fs::read(dir.path().join("0A1B2C3D.chunk")).unwrap(),
+            URL.as_bytes()
         );
+    }
+
+    #[test]
+    fn real_check_rejects_garbage() {
+        assert!(!crate::download::chunk_intact(b"not a chunk"));
     }
 
     #[test]

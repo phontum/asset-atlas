@@ -18,13 +18,11 @@ use fab_multi_downloader_lib::auth::{
     KeyringStore, SessionStore, extract_auth_code, persist_session, restore_session, slim_session,
 };
 use fab_multi_downloader_lib::chunkstore::{self, DiskChunkSource};
-use fab_multi_downloader_lib::download::{
-    ChunkCache, ChunkSource, HttpChunkSource, download_asset,
-};
+use fab_multi_downloader_lib::download::HttpChunkSource;
 use fab_multi_downloader_lib::index::DownloadIndex;
 use fab_multi_downloader_lib::library::{LibraryItem, newest_engine, to_library_items};
-use fab_multi_downloader_lib::manifest::{AssetManifest, ManifestFile, fetch_manifest};
-use fab_multi_downloader_lib::pack::{deps, header::ManifestHeaders, index::PackIndex, plan};
+use fab_multi_downloader_lib::manifest::{AssetManifest, fetch_manifest};
+use fab_multi_downloader_lib::pack::{deps, header::ManifestHeaders, index::PackIndex, ops, plan};
 use fab_multi_downloader_lib::{convert, unity};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -50,7 +48,7 @@ impl Ctx {
     }
 
     fn chunk_dir(&self) -> PathBuf {
-        self.data.join("packcache").join("chunks")
+        ops::chunk_dir(&self.data)
     }
 
     /// Restores the saved Epic session, refreshing the access token.
@@ -186,33 +184,7 @@ async fn resolve(
     let item = ctx.find(asset).await?;
     let (artifact, m) = ctx.manifest(&item).await?;
     let idx = PackIndex::new(&m);
-    // Accept bare names ("SM_Antenna") as well as package and manifest paths.
-    let mut full_roots = Vec::new();
-    for r in roots {
-        if r.starts_with('/') || r.contains('/') {
-            full_roots.push(r.clone());
-            continue;
-        }
-        let want = format!("/{}.uasset", r.to_lowercase());
-        let hits: Vec<_> = idx
-            .files
-            .iter()
-            .filter(|f| f.path.to_lowercase().ends_with(&want))
-            .collect();
-        match hits.as_slice() {
-            [one] => full_roots.push(one.path.clone()),
-            [] => return Err(format!("No package named {r} in this pack.")),
-            many => {
-                return Err(format!(
-                    "{r} is ambiguous: {}",
-                    many.iter()
-                        .map(|f| f.path.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            }
-        }
-    }
+    let full_roots = ops::root_paths(&idx, roots)?;
     let src = ctx.chunks();
     let headers = ManifestHeaders::new(src.clone(), &m);
     let closure = deps::resolve(&m, &idx, &headers, &full_roots, opts)
@@ -274,20 +246,6 @@ fn print_closure(c: &deps::DepClosure, idx: &PackIndex) {
     }
 }
 
-/// Adds the pack's `.uproject` and `Config/*.ini` (a few KB) so converters can read the engine
-/// version and project settings instead of guessing them.
-fn with_project_files(m: &AssetManifest, mut files: Vec<String>) -> Vec<String> {
-    for f in &m.files {
-        let lower = f.path.to_ascii_lowercase();
-        let in_root = !lower.contains('/');
-        let config = lower.starts_with("config/") || lower.contains("/config/");
-        if (in_root && lower.ends_with(".uproject")) || (config && lower.ends_with(".ini")) {
-            files.push(f.path.clone());
-        }
-    }
-    files
-}
-
 fn print_plan(p: &plan::DownloadPlan, header_bytes: u64) {
     println!(
         "Selection: {} files, {} on disk; {} chunks, {} to download ({} already cached).",
@@ -323,34 +281,26 @@ async fn fetch(
 ) -> Res<Staged> {
     let (item, artifact, m, idx, c, src) = resolve(ctx, asset, roots, opts).await?;
     print_closure(&c, &idx);
-    let p = plan::plan(&m, &with_project_files(&m, c.files()), |g| src.contains(g));
+    let p = plan::plan(&m, &ops::with_project_files(&m, c.files()), |g| {
+        src.contains(g)
+    });
     print_plan(&p, c.header_bytes());
-    let build = m.build_version.replace(
-        |ch: char| !ch.is_ascii_alphanumeric() && ch != '.' && ch != '-',
-        "_",
-    );
-    let folder = out.unwrap_or_else(|| ctx.data.join("packcache").join(&artifact).join(&build));
-    let files: Vec<&ManifestFile> = m
-        .files
-        .iter()
-        .filter(|f| p.files.contains(&f.path))
-        .collect();
+    let build = m.build_version.clone();
+    let folder = out.unwrap_or_else(|| ops::stage_dir(&ctx.data, &artifact, &build));
     let sem = Arc::new(tokio::sync::Semaphore::new(
         fab_multi_downloader_lib::download::CHUNK_CONCURRENCY,
     ));
-    let src_dyn: Arc<dyn ChunkSource> = src.clone();
-    let cache = ChunkCache::new(src_dyn, sem, m.chunk_sha.clone(), &files);
     let before = chunkstore::usage(&ctx.chunk_dir());
     let started = std::time::Instant::now();
     let tok = tokio_util::sync::CancellationToken::new();
-    download_asset(&cache, &folder, &files, &tok, &|_| {})
+    ops::fetch_files(src.clone(), sem, &m, &p.files, &folder, &tok, &|_| {})
         .await
         .map_err(|e| e.to_string())?;
     let fetched = chunkstore::usage(&ctx.chunk_dir()).saturating_sub(before);
     println!(
         "Done in {:.1}s: {} files verified (SHA1) in {}; {} newly downloaded.",
         started.elapsed().as_secs_f64(),
-        files.len(),
+        p.files.len(),
         folder.display(),
         mb(fetched)
     );
@@ -392,37 +342,33 @@ async fn export_unity(
             .find(|k| k.rsplit('/').next() == Some(name.as_str()))
             .cloned()
             .ok_or(format!("{name} is not in the fetched closure"))?;
-        let out = ctx
-            .data
-            .join("packcache")
-            .join(&staged.artifact)
-            .join("converted")
-            .join(&staged.build)
-            .join(&name);
+        let out = ops::converted_dir(&ctx.data, &staged.artifact, &staged.build, &name);
         let started = std::time::Instant::now();
-        let failures = convert::run(&converter, &staged.folder, &package, &out)?;
-        let mesh = convert::read_mesh(&out, &name)?;
+        let done = ops::convert_and_export(
+            &converter,
+            &staged.folder,
+            &package,
+            &out,
+            &unity::ExportOpts {
+                project: project.clone(),
+                pipeline: pipeline.clone(),
+                pack: staged.item.title.clone(),
+                package: package.clone(),
+                artifact: staged.artifact.clone(),
+                build: ops::build_folder(&staged.build),
+            },
+        )?;
+        let (mesh, rep) = (&done.mesh, &done.report);
         println!(
             "Converted {name} in {:.1}s: {} LOD(s), {} material slot(s).",
             started.elapsed().as_secs_f64(),
             mesh.lods.len(),
             mesh.slots.len()
         );
-        for f in &failures {
+        for f in &done.failures {
             let short: String = f.chars().take(160).collect();
             println!("  converter: {short}");
         }
-        let rep = unity::export(
-            &mesh,
-            &unity::ExportOpts {
-                project: project.clone(),
-                pipeline: pipeline.clone(),
-                pack: staged.item.title.clone(),
-                package,
-                artifact: staged.artifact.clone(),
-                build: staged.build.clone(),
-            },
-        )?;
         println!(
             "Exported {} files to {}",
             rep.files.len(),
@@ -521,7 +467,7 @@ async fn run(mut args: Vec<String>) -> Res<()> {
             let (_, artifact, m, idx, c, src) = resolve(&ctx, asset, roots, &opts).await?;
             print_closure(&c, &idx);
             print_plan(
-                &plan::plan(&m, &with_project_files(&m, c.files()), |g| src.contains(g)),
+                &plan::plan(&m, &ops::with_project_files(&m, c.files()), |g| src.contains(g)),
                 c.header_bytes(),
             );
             if thumbs {

@@ -48,7 +48,7 @@ export type JobState =
 export interface Progress {
   /** Queue row id: asset id for downloads, `copy:{assetId}:{project}` for copies. */
   key: string;
-  kind: "download" | "copy" | "free" | "freeCopy" | "claim";
+  kind: "download" | "copy" | "free" | "freeCopy" | "claim" | "pack";
   /** Project name for copies. */
   target: string | null;
   assetId: string;
@@ -89,6 +89,86 @@ export interface UeProject {
   dir: string;
   engineVersion: string | null;
   lastOpened: string | null;
+}
+
+export type PackKind =
+  | "staticMesh"
+  | "skeletalMesh"
+  | "material"
+  | "materialInstance"
+  | "materialFunction"
+  | "texture"
+  | "level"
+  | "blueprint"
+  | "animation"
+  | "audio"
+  | "effect"
+  | "otherAsset"
+  | "nonAsset";
+
+/** One file inside a Fab pack's manifest. */
+export interface PackFile {
+  path: string;
+  /** Unreal package path (`/Game/...`) for .uasset/.umap files. */
+  package: string | null;
+  kind: PackKind;
+  size: number;
+}
+
+export interface PackView {
+  artifact: string;
+  build: string;
+  engine: string;
+  files: PackFile[];
+  /** Files already rebuilt in the pack cache. */
+  staged: string[];
+  packBytes: number;
+  packDownloadBytes: number;
+}
+
+export interface DownloadPlan {
+  files: string[];
+  missing: string[];
+  fileBytes: number;
+  chunks: number;
+  downloadBytes: number;
+  cachedBytes: number;
+  packDownloadBytes: number;
+}
+
+export interface DepRow {
+  package: string;
+  path: string;
+  kind: PackKind;
+  class: string;
+  size: number;
+  usedBy: string[];
+  root: boolean;
+}
+
+export interface DepView {
+  rows: DepRow[];
+  external: string[];
+  skipped: string[];
+  failed: string[];
+  plan: DownloadPlan;
+  headerBytes: number;
+}
+
+export interface PackJob {
+  artifact: string;
+  roots: string[];
+  full: boolean;
+  unityProject?: string | null;
+  unityName?: string | null;
+  pipeline?: "auto" | "hdrp" | "urp" | "builtin" | null;
+}
+
+export interface CacheUsage {
+  chunks: number;
+  files: number;
+  limitMb: number;
+  dir: string;
 }
 
 /** A Fab store listing (Unreal Engine listings only). */
@@ -220,6 +300,18 @@ export const api = {
   getAssetSize: (assetId: string, namespace: string, artifactId: string) =>
     invoke<SizeInfo>("get_asset_size", { assetId, namespace, artifactId }),
   listProjects: () => invoke<UeProject[]>("list_projects"),
+  packOpen: (assetId: string, namespace: string, title: string, artifactId: string, engineVersion: string) =>
+    invoke<PackView>("pack_open", { assetId, namespace, title, artifactId, engineVersion }),
+  packDeps: (artifact: string, roots: string[], full: boolean) =>
+    invoke<DepView>("pack_deps", { artifact, roots, full }),
+  packThumbnail: (artifact: string, path: string) => invoke<string | null>("pack_thumbnail", { artifact, path }),
+  packStart: (job: PackJob) => invoke<string>("pack_start", { job }),
+  packCacheUsage: () => invoke<CacheUsage>("pack_cache_usage"),
+  packCacheSetLimit: (mb: number) => invoke<CacheUsage>("pack_cache_set_limit", { mb }),
+  packCacheClear: (what: "chunks" | "all", busy: boolean) => invoke<CacheUsage>("pack_cache_clear", { what, busy }),
+  converterStatus: () => invoke<{ path: string | null }>("converter_status"),
+  setConverter: (path: string) => invoke<{ path: string | null }>("set_converter", { path }),
+  installConverter: () => invoke<boolean>("install_converter"),
   addProject: (path: string) => invoke<UeProject>("add_project", { path }),
   checkAddToProject: (assetIds: string[], projectPath: string, preferred: Record<string, string>) =>
     invoke<AddCheck[]>("check_add_to_project", { assetIds, projectPath, preferred }),

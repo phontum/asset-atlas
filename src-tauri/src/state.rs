@@ -21,6 +21,8 @@ pub struct AppState {
     /// The last claim runs' reports, by queue key.
     pub claim_reports:
         std::sync::Mutex<std::collections::HashMap<String, crate::fabweb::claim::ReportView>>,
+    /// Packs open in the pack browser, and the shared chunk cache.
+    pub packs: crate::packui::Packs,
 }
 
 impl AppState {
@@ -46,6 +48,7 @@ impl AppState {
             search_corpus: std::sync::Mutex::new(None),
             fab: tokio::sync::Mutex::new(None),
             claim_reports: Default::default(),
+            packs: Default::default(),
         }
     }
 }

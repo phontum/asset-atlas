@@ -44,6 +44,11 @@ pub async fn get_chunk(
     }
 }
 
+/// Whether `buf` is a well-formed chunk whose data matches the SHA1 in its own header.
+pub fn chunk_intact(buf: &[u8]) -> bool {
+    parse_chunk(buf.to_vec(), "", None).is_ok()
+}
+
 fn parse_chunk(buf: Vec<u8>, guid: &str, expected_sha: Option<&str>) -> Result<Vec<u8>, AppError> {
     use sha1::{Digest, Sha1};
     let chunk = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

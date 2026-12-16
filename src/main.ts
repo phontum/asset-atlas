@@ -1,6 +1,7 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import { startUpdateCheck } from "./update";
 import { showFreePicks } from "./fabstore";
+import { onPackProgress, openPackBrowser } from "./packbrowser";
 import { chooseFreeFolder, hideFreeTab, onFreeJobEnded, renderFreeTab, setFreeAddHandler } from "./free";
 import { hideAllTab, markOwned, redrawAllTab, renderAllTab, storeChanged, type AllCtx } from "./all";
 import {
@@ -823,7 +824,7 @@ function row(item: LibraryItem, opts: { inAll?: boolean } = {}): HTMLTableRowEle
     if (state.user && !state.sizes.has(artifactId)) sizeObserver.observe(sizeCell);
   }
   // Any active job on this asset (its download, or a copy that may be downloading it) locks the row.
-  const job = [...state.jobs.values()].find((j) => j.assetId === item.assetId && isActive(j));
+  const job = [...state.jobs.values()].find((j) => j.assetId === item.assetId && j.kind !== "pack" && isActive(j));
   const verifying = state.verifying.get(item.assetId);
   let actions: Node;
   if (inAll && !state.user) {
@@ -850,6 +851,12 @@ function row(item: LibraryItem, opts: { inAll?: boolean } = {}): HTMLTableRowEle
         textContent: "Add to project",
         disabled: ver === null,
         onclick: () => addToProject([item]),
+      }),
+      el("button", {
+        textContent: "Browse contents",
+        title: "See the meshes, materials and textures inside, and download or export only what you pick",
+        disabled: ver === null || artifactId === null,
+        onclick: () => void browsePack(item, ver!, artifactId!),
       }),
     );
   }
@@ -885,6 +892,15 @@ function row(item: LibraryItem, opts: { inAll?: boolean } = {}): HTMLTableRowEle
     el("td", {}, select),
     el("td", {}, actions),
   );
+}
+
+function browsePack(item: LibraryItem, engine: string, artifactId: string) {
+  void openPackBrowser(item, engine, artifactId, {
+    toast,
+    ask,
+    pickProject: (e) => pickProject(e),
+    packJobsActive: () => [...state.jobs.values()].some((j) => j.kind === "pack" && isActive(j)),
+  });
 }
 
 const STATE_TEXT: Record<string, string> = {
@@ -1019,6 +1035,8 @@ function drawQueue() {
     r.title.textContent =
       p.kind === "claim"
         ? `Claim: ${p.title}`
+        : p.kind === "pack"
+        ? `${p.title}${p.target ? ` → ${p.target}` : ""}`
         : p.kind === "free"
         ? `${p.title} (${p.engineVersion})`
         : p.kind === "freeCopy"
@@ -1026,7 +1044,9 @@ function drawQueue() {
           : `${p.title} (UE ${p.engineVersion})${p.kind === "copy" ? ` → ${p.target}` : ""}`;
     r.bar.value = p.state === "done" ? 100 : pct;
     r.info.textContent =
-      p.state === "claiming" && p.totalBytes
+      p.kind === "pack" && p.message && p.state !== "downloading"
+        ? (p.state === "failed" ? "Failed: " : "") + p.message
+        : p.state === "claiming" && p.totalBytes
         ? `Claiming ${p.doneBytes}/${p.totalBytes}`
         : (p.state === "downloading" || p.state === "copying") && p.totalBytes
         ? `${p.state === "copying" ? "Copying " : ""}${pct}% · ${fmtBytes(p.doneBytes)} / ${fmtBytes(p.totalBytes)} · ${fmtBytes(p.bytesPerSec)}/s`
@@ -1150,6 +1170,11 @@ async function boot() {
         storeChanged();
         if (p.state !== "failed" && !/^Claimed 0\b/.test(p.message ?? "")) void refreshLibraryQuietly();
       }
+      return;
+    }
+    if (p.kind === "pack") {
+      onPackProgress(p);
+      if (ended && p.message) toast(`${p.title}: ${p.message}`);
       return;
     }
     if (p.kind === "free" || p.kind === "freeCopy") {

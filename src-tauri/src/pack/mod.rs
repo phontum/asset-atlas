@@ -3,4 +3,5 @@
 pub mod deps;
 pub mod header;
 pub mod index;
+pub mod ops;
 pub mod plan;

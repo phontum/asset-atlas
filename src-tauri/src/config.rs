@@ -16,6 +16,10 @@ pub struct Config {
     pub last_tab: String,
     /// Answer to the "Use fab.com from the app?" notice: "accepted", "declined" or not asked.
     pub fab_store: Option<String>,
+    /// Size cap for the pack browser's chunk cache, in MB (least recently used chunks go first).
+    pub pack_cache_limit_mb: u64,
+    /// The Unreal converter executable, when not in its default place.
+    pub converter: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -28,6 +32,8 @@ impl Default for Config {
             free_size: "2K".into(),
             last_tab: "fab".into(),
             fab_store: None,
+            pack_cache_limit_mb: 5000,
+            converter: None,
         }
     }
 }
@@ -76,6 +82,8 @@ mod tests {
             free_size: "4K".into(),
             last_tab: "polyhaven".into(),
             fab_store: Some("accepted".into()),
+            pack_cache_limit_mb: 1234,
+            converter: Some(PathBuf::from("C:\\c.exe")),
         };
         c.save(d.path()).unwrap();
         assert_eq!(Config::load(d.path()), c);

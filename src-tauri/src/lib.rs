@@ -13,6 +13,7 @@ pub mod library;
 pub mod manifest;
 pub mod normals;
 pub mod pack;
+pub mod packui;
 pub mod platform;
 pub mod projects;
 pub mod search;
@@ -91,6 +92,16 @@ pub fn run() {
             sources::commands::get_last_tab,
             sources::commands::set_last_tab,
             sources::commands::start_free_download,
+            packui::pack_open,
+            packui::pack_deps,
+            packui::pack_thumbnail,
+            packui::pack_start,
+            packui::pack_cache_usage,
+            packui::pack_cache_set_limit,
+            packui::pack_cache_clear,
+            packui::converter_status,
+            packui::set_converter,
+            packui::install_converter,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

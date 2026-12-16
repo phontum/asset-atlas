@@ -77,6 +77,14 @@ pub fn classify(path: &str) -> Kind {
         .filter(|(pre, _)| upper.starts_with(pre))
         .max_by_key(|(pre, _)| pre.len())
     {
+        // "S_" is also used for sounds: trust an audio folder or a "_Cue" name over it.
+        let audio = upper.trim_end_matches(".UASSET").ends_with("_CUE")
+            || lower
+                .split('/')
+                .any(|seg| matches!(seg, "audio" | "sound" | "sounds" | "sfx"));
+        if *k == Kind::StaticMesh && upper.starts_with("S_") && audio {
+            return Kind::Audio;
+        }
         return *k;
     }
     for seg in lower.split('/').rev().skip(1) {
@@ -173,6 +181,20 @@ impl PackIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s_prefix_sounds_are_audio() {
+        assert_eq!(
+            classify("P/Content/Audio/Car/S_Horn_01a_Cue.uasset"),
+            Kind::Audio
+        );
+        assert_eq!(classify("P/Content/Props/S_Fence_Cue.uasset"), Kind::Audio);
+        assert_eq!(classify("P/Content/Props/S_Fence.uasset"), Kind::StaticMesh);
+        assert_eq!(
+            classify("P/Content/Audio/SM_Speaker.uasset"),
+            Kind::StaticMesh
+        );
+    }
 
     #[test]
     fn classifies_by_prefix_then_folder() {
