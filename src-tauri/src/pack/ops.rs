@@ -119,6 +119,20 @@ pub async fn fetch_files(
     download_asset(&cache, folder, &files, cancel, on_bytes).await
 }
 
+/// The mesh format to export, by name (`glb` or `fbx`). FBX needs glb2fbx next to the converter.
+pub fn mesh_format(converter: &Path, name: &str) -> Result<unity::MeshFormat, String> {
+    match name {
+        "glb" | "" => Ok(unity::MeshFormat::Glb),
+        "fbx" => convert::fbx_tool(converter)
+            .map(|tool| unity::MeshFormat::Fbx { tool })
+            .ok_or_else(|| {
+                "FBX export needs glb2fbx next to the converter. Install the converter again to add it."
+                    .to_string()
+            }),
+        other => Err(format!("Unknown mesh format {other}: use glb or fbx.")),
+    }
+}
+
 /// What converting and exporting one mesh produced.
 pub struct MeshExport {
     pub mesh: convert::ConvertedMesh,
@@ -127,23 +141,90 @@ pub struct MeshExport {
     pub report: unity::ExportReport,
 }
 
-/// Converts `package` (a mesh's package path) from the staged tree and exports it to Unity.
+/// One mesh to convert: its package path, its manifest path in the staged tree, and the reader
+/// for the engine that saved it ([`convert::backend_for`]).
+pub struct MeshSource<'a> {
+    pub package: &'a str,
+    pub path: &'a str,
+    pub backend: convert::Backend,
+}
+
+/// Converts a mesh from the staged tree with the reader for its engine and exports it to Unity.
 pub fn convert_and_export(
     converter: &Path,
     staged: &Path,
-    package: &str,
+    mesh: &MeshSource,
     out: &Path,
     opts: &unity::ExportOpts,
 ) -> Result<MeshExport, String> {
+    let package = mesh.package;
     let name = package.rsplit('/').next().unwrap_or(package);
-    let failures = convert::run(converter, staged, package, out)?;
-    let mesh = convert::read_mesh(out, name)?;
+    let failures = match mesh.backend {
+        convert::Backend::Cue4Parse => convert::run(converter, staged, package, out)?,
+        convert::Backend::Ue4Source => {
+            let reader = convert::ue4::reader(converter)
+                .ok_or_else(|| mesh_error(name, convert::ue4::MISSING))?;
+            convert::ue4::run(&reader, converter, staged, mesh.path, out)
+                .map_err(|why| mesh_error(name, &why))?
+        }
+    };
+    // When the converter writes no mesh it says why on its output; "produced no mesh" alone
+    // sends people hunting for a bug that isn't there.
+    let mesh = convert::read_mesh(out, name).map_err(|e| {
+        match convert::mesh_failure(&failures, name) {
+            Some(why) => mesh_error(name, &why),
+            None => e,
+        }
+    })?;
     let report = unity::export(&mesh, opts)?;
     Ok(MeshExport {
         mesh,
         failures,
         report,
     })
+}
+
+/// How [`convert_and_export`] words a mesh's failure when it knows the reason.
+fn mesh_error(name: &str, why: &str) -> String {
+    format!("{name}: {why}")
+}
+
+/// The reason inside an error from [`convert_and_export`], without the mesh name it may lead with.
+pub fn mesh_error_reason<'a>(name: &str, err: &'a str) -> &'a str {
+    err.strip_prefix(&mesh_error(name, "")).unwrap_or(err)
+}
+
+/// One line for a batch of meshes that couldn't be exported, from `(mesh, reason)` pairs: the
+/// meshes that share a reason are listed together, so 24 identical failures read as one.
+pub fn summarize_failures(failed: &[(String, String)]) -> String {
+    const SHOWN: usize = 4;
+    let mut groups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (mesh, reason) in failed {
+        match groups.iter_mut().find(|(r, _)| r == reason) {
+            Some((_, meshes)) => meshes.push(mesh),
+            None => groups.push((reason, vec![mesh])),
+        }
+    }
+    groups
+        .iter()
+        .map(|(reason, meshes)| {
+            let list = meshes
+                .iter()
+                .take(SHOWN)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let more = meshes.len().saturating_sub(SHOWN);
+            let n = meshes.len();
+            let noun = if n == 1 { "mesh" } else { "meshes" };
+            if more > 0 {
+                format!("{n} {noun} couldn't be exported ({list} and {more} more): {reason}")
+            } else {
+                format!("{n} {noun} couldn't be exported ({list}): {reason}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Remembers headers already read, so browsing, thumbnails and dependency checks read each one
@@ -248,5 +329,49 @@ mod tests {
         assert_eq!(build_folder("5.3.0-1+++UE5"), "5.3.0-1___UE5");
         assert!(stage_dir(d, "Art", "1+x").ends_with("packcache/Art/1_x"));
         assert!(converted_dir(d, "Art", "1", "SM_A").ends_with("packcache/Art/converted/1/SM_A"));
+    }
+
+    fn failed(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(m, r)| (m.to_string(), r.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn the_reason_comes_back_out_of_a_mesh_error() {
+        let e = mesh_error("SM_A", "old format");
+        assert_eq!(mesh_error_reason("SM_A", &e), "old format");
+        // Errors that don't lead with the name (I/O, converter crashes) are kept whole.
+        assert_eq!(
+            mesh_error_reason("SM_A", "The converter failed (exit 1)"),
+            "The converter failed (exit 1)"
+        );
+        assert_eq!(mesh_error_reason("SM_B", &e), e);
+    }
+
+    #[test]
+    fn failures_with_one_reason_read_as_one() {
+        let many: Vec<(&str, &str)> = ["A", "B", "C", "D", "E", "F"]
+            .iter()
+            .map(|m| (*m, "old format"))
+            .collect();
+        assert_eq!(
+            summarize_failures(&failed(&many)),
+            "6 meshes couldn't be exported (A, B, C, D and 2 more): old format"
+        );
+        assert_eq!(
+            summarize_failures(&failed(&[("SM_A", "old format")])),
+            "1 mesh couldn't be exported (SM_A): old format"
+        );
+    }
+
+    #[test]
+    fn failures_with_different_reasons_stay_apart() {
+        assert_eq!(
+            summarize_failures(&failed(&[("A", "x"), ("B", "y"), ("C", "x")])),
+            "2 meshes couldn't be exported (A, C): x · 1 mesh couldn't be exported (B): y"
+        );
+        assert_eq!(summarize_failures(&[]), "");
     }
 }

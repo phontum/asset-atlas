@@ -58,7 +58,7 @@ namespace AssetAtlas.Bridge
             {
                 // Only the export's own inputs: building writes .mat and .prefab files, which must not
                 // schedule another build.
-                if (!(path.EndsWith(AtlasManifest.Suffix) || path.EndsWith(".glb") || path.EndsWith(".png"))) continue;
+                if (!(path.EndsWith(AtlasManifest.Suffix) || path.EndsWith(".glb") || path.EndsWith(".fbx") || path.EndsWith(".png"))) continue;
                 var manifest = path.EndsWith(AtlasManifest.Suffix) ? path : ManifestFor(path);
                 if (manifest == null || !Pending.Add(manifest)) continue;
                 EditorApplication.delayCall += () =>

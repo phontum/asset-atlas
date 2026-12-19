@@ -102,6 +102,9 @@ pub fn run() {
             packui::converter_status,
             packui::set_converter,
             packui::install_converter,
+            packui::pack_reveal,
+            packui::pack_reveal_job,
+            packui::reveal_download,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

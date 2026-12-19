@@ -841,6 +841,13 @@ function row(item: LibraryItem, opts: { inAll?: boolean } = {}): HTMLTableRowEle
       "div",
       { className: "actions" },
       isDownloaded || isIncomplete ? el("button", { textContent: "Verify", onclick: () => verify(item) }) : null,
+      isDownloaded || isIncomplete
+        ? el("button", {
+            textContent: "Open",
+            title: `Show the UE ${ver} download in the file manager`,
+            onclick: () => api.revealDownload(item.assetId, item.title, ver!).catch((e) => toast(String(e))),
+          })
+        : null,
       el("button", {
         className: isDownloaded ? "" : "primary",
         textContent: isDownloaded ? "Re-download" : isIncomplete ? "Resume" : "Download",
@@ -997,6 +1004,24 @@ function jobButton(p: Progress): { kind: string; node: HTMLElement | null } {
     };
   if (p.kind === "free" && ended)
     return { kind: "retry", node: el("button", { textContent: "Retry", onclick: () => retryFree(p.key) }) };
+  if (p.kind === "pack" && p.state === "done" && p.key !== "pack:converter")
+    return {
+      kind: "open",
+      node: el("button", {
+        textContent: "Open",
+        title: "Show the downloaded or exported files in the file manager",
+        onclick: () => api.packRevealJob(p.key).catch((e) => toast(String(e))),
+      }),
+    };
+  if (p.kind === "download" && p.state === "done")
+    return {
+      kind: "open",
+      node: el("button", {
+        textContent: "Open",
+        title: "Show the downloaded files in the file manager",
+        onclick: () => api.revealDownload(p.assetId, p.title, p.engineVersion).catch((e) => toast(String(e))),
+      }),
+    };
   if (p.kind === "claim" && (p.state === "done" || p.state === "cancelled"))
     return { kind: "details", node: el("button", { textContent: "Details", onclick: () => void showClaimReport(p) }) };
   return { kind: "none", node: null };

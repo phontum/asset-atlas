@@ -29,6 +29,8 @@ pub struct OpenPack {
 #[derive(Default)]
 pub struct Packs {
     open: Mutex<HashMap<String, Arc<OpenPack>>>,
+    /// Where each finished pack job put its files, by queue key, for "Open".
+    outputs: Mutex<HashMap<String, PathBuf>>,
     disk: OnceLock<Arc<DiskChunkSource>>,
 }
 
@@ -147,8 +149,70 @@ pub struct DepView {
     /// Material graph internals left out (see `ResolveOpts::for_export`).
     pub skipped: Vec<String>,
     pub failed: Vec<String>,
+    /// Selected static meshes that can't be exported to Unity, and why.
+    pub blocked: Vec<BlockedMesh>,
     pub plan: plan::DownloadPlan,
     pub header_bytes: u64,
+}
+
+/// A selected static mesh the converter can't read.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedMesh {
+    pub path: String,
+    pub name: String,
+    pub reason: String,
+}
+
+/// The reader for each static mesh among `roots`, and those no installed reader can read, from the
+/// engine version in their headers (cached, so cheap after the dependency pass). `ue4_reader` says
+/// whether the Unreal 4 reader is installed. A header that can't be read isn't a reason to refuse:
+/// dependency resolution reports it, and the mesh goes to the CUE4Parse converter.
+async fn mesh_backends(
+    pack: &OpenPack,
+    roots: &[String],
+    ue4_reader: bool,
+) -> (HashMap<String, crate::convert::Backend>, Vec<BlockedMesh>) {
+    use crate::convert::{Backend, backend_for, unsupported_source};
+    use crate::pack::header::HeaderSource;
+    let mut backends = HashMap::new();
+    let mut out = Vec::new();
+    for path in roots {
+        let is_mesh = pack
+            .index
+            .files
+            .iter()
+            .any(|f| &f.path == path && f.kind == Kind::StaticMesh);
+        let Some(mf) = pack.manifest.files.iter().find(|f| &f.path == path) else {
+            continue;
+        };
+        if !is_mesh {
+            continue;
+        }
+        let Ok(h) = pack.headers.header(mf).await else {
+            backends.insert(path.clone(), Backend::Cue4Parse);
+            continue;
+        };
+        match unsupported_source(&h.saved_by, ue4_reader) {
+            Some(reason) => out.push(BlockedMesh {
+                path: path.clone(),
+                name: short(path).replace(".uasset", ""),
+                reason,
+            }),
+            None => {
+                let backend = backend_for(&h.saved_by).unwrap_or(Backend::Cue4Parse);
+                backends.insert(path.clone(), backend);
+            }
+        }
+    }
+    (backends, out)
+}
+
+/// Whether the Unreal 4 reader is installed next to the converter.
+fn ue4_reader(state: &AppState) -> bool {
+    converter(state)
+        .and_then(|c| crate::convert::ue4::reader(&c))
+        .is_some()
 }
 
 fn short(p: &str) -> String {
@@ -220,6 +284,7 @@ pub async fn pack_deps(
             .collect(),
         skipped: c.skipped.keys().cloned().collect(),
         failed: c.failed.iter().map(|(p, e)| format!("{p}: {e}")).collect(),
+        blocked: mesh_backends(&pack, &roots, ue4_reader(&state)).await.1,
         header_bytes: c.header_bytes(),
         plan,
     })
@@ -289,13 +354,30 @@ fn converter(state: &AppState) -> Option<PathBuf> {
 #[serde(rename_all = "camelCase")]
 pub struct ConverterStatus {
     pub path: Option<String>,
+    /// Whether glb2fbx is installed next to the converter (needed for FBX export).
+    pub fbx: bool,
+    /// Whether the Unreal 4 reader is installed next to the converter (needed for meshes saved
+    /// by Unreal 4.26/4.27).
+    pub ue4: bool,
+}
+
+fn status_of(path: &Path) -> ConverterStatus {
+    ConverterStatus {
+        path: Some(path.display().to_string()),
+        fbx: crate::convert::fbx_tool(path).is_some(),
+        ue4: crate::convert::ue4::reader(path).is_some(),
+    }
 }
 
 #[tauri::command]
 pub fn converter_status(state: State<'_, AppState>) -> ConverterStatus {
-    ConverterStatus {
-        path: converter(&state).map(|p| p.display().to_string()),
-    }
+    converter(&state)
+        .map(|c| status_of(&c))
+        .unwrap_or(ConverterStatus {
+            path: None,
+            fbx: false,
+            ue4: false,
+        })
 }
 
 /// Points the app at a converter executable (from `tools/ue-convert/build.mjs`).
@@ -308,7 +390,7 @@ pub fn set_converter(state: State<'_, AppState>, path: String) -> Result<Convert
     let mut cfg = state.config.lock().unwrap();
     cfg.converter = Some(p);
     cfg.save(&state.data_dir).map_err(|e| e.to_string())?;
-    Ok(ConverterStatus { path: Some(path) })
+    Ok(status_of(Path::new(&path)))
 }
 
 /// The build script, embedded so the app can install the converter itself.
@@ -400,6 +482,8 @@ pub struct PackJob {
     pub unity_name: Option<String>,
     /// `auto`, `hdrp`, `urp` or `builtin`.
     pub pipeline: Option<String>,
+    /// Mesh format: `glb` (default) or `fbx`.
+    pub format: Option<String>,
 }
 
 /// Starts a selective download (and export) as a queue job. Returns its queue key.
@@ -450,7 +534,15 @@ pub fn pack_start(app: AppHandle, job: PackJob) -> Result<String, String> {
             Some("Resolving dependencies".into()),
         );
         match run_job(&app2, &info, &pack, &job, &tok).await {
-            Ok(msg) => emit(&app2, &info, "done", 0, 0, 0, Some(msg)),
+            Ok((msg, dir)) => {
+                let st = app2.state::<AppState>();
+                st.packs
+                    .outputs
+                    .lock()
+                    .unwrap()
+                    .insert(info.key.clone(), dir);
+                emit(&app2, &info, "done", 0, 0, 0, Some(msg))
+            }
             Err(_) if tok.is_cancelled() => emit(&app2, &info, "cancelled", 0, 0, 0, None),
             Err(e) => emit(&app2, &info, "failed", 0, 0, 0, Some(e)),
         }
@@ -467,10 +559,33 @@ async fn run_job(
     pack: &OpenPack,
     job: &PackJob,
     tok: &CancellationToken,
-) -> Result<String, String> {
+) -> Result<(String, PathBuf), String> {
     let state = app.state::<AppState>();
     let m = &pack.manifest;
-    let roots = ops::root_paths(&pack.index, &job.roots)?;
+    let mut roots = ops::root_paths(&pack.index, &job.roots)?;
+    // Meshes the converter can't read are left out before anything is downloaded: if that is
+    // every mesh there is nothing to export, and the download would be wasted.
+    let mut failed: Vec<(String, String)> = Vec::new();
+    let mut backends = HashMap::new();
+    if job.unity_project.is_some() {
+        let (chosen, blocked) = mesh_backends(pack, &roots, ue4_reader(&state)).await;
+        backends = chosen;
+        if !blocked.is_empty() {
+            roots.retain(|r| !blocked.iter().any(|b| &b.path == r));
+            failed.extend(blocked.into_iter().map(|b| (b.name, b.reason)));
+            let any_mesh = pack
+                .index
+                .files
+                .iter()
+                .any(|f| f.kind == Kind::StaticMesh && roots.contains(&f.path));
+            if !any_mesh {
+                return Err(format!(
+                    "Nothing to export. {}",
+                    ops::summarize_failures(&failed)
+                ));
+            }
+        }
+    }
     let c = deps::resolve(m, &pack.index, &pack.headers, &roots, &opts(job.full))
         .await
         .map_err(|e| e.to_string())?;
@@ -494,10 +609,9 @@ async fn run_job(
     .map_err(|e| e.to_string())?;
     let fetched = chunkstore::usage(&ops::chunk_dir(&state.data_dir)).saturating_sub(before);
     let Some(project) = &job.unity_project else {
-        return Ok(format!(
-            "{} files ready ({} downloaded)",
-            p.files.len(),
-            mb(fetched)
+        return Ok((
+            format!("{} files ready ({} downloaded)", p.files.len(), mb(fetched)),
+            folder,
         ));
     };
 
@@ -518,6 +632,7 @@ async fn run_job(
         return Err("Nothing to export: pick at least one static mesh.".into());
     }
     let mut notes = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
     for (i, path) in meshes.iter().enumerate() {
         if tok.is_cancelled() {
             return Err("cancelled".into());
@@ -547,24 +662,66 @@ async fn run_job(
             package: package.clone(),
             artifact: pack.artifact.clone(),
             build: ops::build_folder(&m.build_version),
+            format: ops::mesh_format(&converter, job.format.as_deref().unwrap_or("glb"))?,
         };
-        let (conv, staged) = (converter.clone(), folder.clone());
+        let (conv, staged, path) = (converter.clone(), folder.clone(), path.to_string());
+        let backend = backends
+            .get(&path)
+            .copied()
+            .unwrap_or(crate::convert::Backend::Cue4Parse);
         let done = tokio::task::spawn_blocking(move || {
-            ops::convert_and_export(&conv, &staged, &package, &out, &opts)
+            let mesh = ops::MeshSource {
+                package: &package,
+                path: &path,
+                backend,
+            };
+            ops::convert_and_export(&conv, &staged, &mesh, &out, &opts)
         })
         .await
-        .map_err(|e| e.to_string())??;
-        notes.extend(done.report.notes);
-    }
-    Ok(format!(
-        "{} mesh(es) exported, {} downloaded{}",
-        meshes.len(),
-        mb(fetched),
-        if notes.is_empty() {
-            String::new()
-        } else {
-            format!(" · {}", notes.join(" "))
+        .map_err(|e| e.to_string())?;
+        // One mesh the converter can't read mustn't cost the others: keep the reason and go on.
+        match done {
+            Ok(done) => {
+                notes.extend(done.report.notes);
+                dirs.push(done.report.dir);
+            }
+            Err(e) => {
+                let why = ops::mesh_error_reason(&name, &e).to_string();
+                failed.push((name, why));
+            }
         }
+    }
+    if dirs.is_empty() {
+        return Err(format!(
+            "Nothing was exported. {}",
+            ops::summarize_failures(&failed)
+        ));
+    }
+    // One mesh: its folder. Several: the pack folder that holds them.
+    let dir = match dirs.as_slice() {
+        [one] => one.clone(),
+        _ => dirs[0]
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dirs[0].clone()),
+    };
+    Ok((
+        format!(
+            "{} mesh(es) exported, {} downloaded{}{}",
+            dirs.len(),
+            mb(fetched),
+            if notes.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", notes.join(" "))
+            },
+            if failed.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", ops::summarize_failures(&failed))
+            }
+        ),
+        dir,
     ))
 }
 
@@ -646,4 +803,71 @@ pub fn pack_cache_clear(
         _ => return Err(format!("Unknown cache part {what}")),
     }
     Ok(usage(&state))
+}
+
+/// Shows a finished pack job's files (the exported mesh folder, or the pack cache folder) in the
+/// file manager.
+#[tauri::command]
+pub fn pack_reveal_job(state: State<'_, AppState>, key: String) -> Result<(), String> {
+    let dir = state
+        .packs
+        .outputs
+        .lock()
+        .unwrap()
+        .get(&key)
+        .cloned()
+        .ok_or("This job's files are no longer known. Open the pack cache folder instead.")?;
+    reveal(&dir)
+}
+
+/// Shows a pack file already downloaded to the pack cache (`path` is its manifest path), the pack's
+/// cache folder (`path` empty), or the whole pack cache (`artifact` empty).
+#[tauri::command]
+pub fn pack_reveal(
+    state: State<'_, AppState>,
+    artifact: String,
+    path: String,
+) -> Result<(), String> {
+    let root = state.data_dir.join("packcache");
+    if artifact.is_empty() {
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        return reveal(&root);
+    }
+    let pack = opened(&state, &artifact)?;
+    let stage = ops::stage_dir(&state.data_dir, &artifact, &pack.manifest.build_version);
+    if path.is_empty() {
+        std::fs::create_dir_all(&stage).map_err(|e| e.to_string())?;
+        return reveal(&stage);
+    }
+    // Only files of this pack's manifest, so the UI can't point outside the cache.
+    let f = pack
+        .manifest
+        .files
+        .iter()
+        .find(|f| f.path == path)
+        .ok_or("That file isn't in this pack.")?;
+    let file = crate::download::safe_join(&stage, &f.path).map_err(|e| e.to_string())?;
+    if !file.is_file() {
+        return Err("That file hasn't been downloaded yet.".into());
+    }
+    reveal(&file)
+}
+
+fn reveal(p: &Path) -> Result<(), String> {
+    tauri_plugin_opener::reveal_item_in_dir(p).map_err(|e| e.to_string())
+}
+
+/// Shows a library asset's downloaded folder (one engine version) in the file manager.
+#[tauri::command]
+pub fn reveal_download(
+    state: State<'_, AppState>,
+    asset_id: String,
+    title: String,
+    engine_version: String,
+) -> Result<(), String> {
+    let dir = crate::library::target_folder(&state, &asset_id, &title, &engine_version)?;
+    if !dir.is_dir() {
+        return Err(format!("{} hasn't been downloaded.", dir.display()));
+    }
+    reveal(&dir)
 }

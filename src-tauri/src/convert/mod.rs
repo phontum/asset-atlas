@@ -1,6 +1,7 @@
 //! Unreal-free conversion: runs the `ue-convert` sidecar (see `tools/ue-convert`) on a staged pack
 //! tree and reads what it wrote back into plain data.
 pub mod textures;
+pub mod ue4;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,37 @@ pub fn converter_path() -> Option<PathBuf> {
     p.exists().then_some(p)
 }
 
+/// The GLB-to-FBX tool built next to the converter (see `tools/ue-convert/build.mjs`).
+pub fn fbx_tool(converter: &Path) -> Option<PathBuf> {
+    let p = converter.with_file_name(if cfg!(windows) {
+        "glb2fbx.exe"
+    } else {
+        "glb2fbx"
+    });
+    p.is_file().then_some(p)
+}
+
+/// Converts a GLB to FBX (centimetres, scaled to keep real-world size) with `tool`.
+pub fn glb_to_fbx(tool: &Path, glb: &Path, fbx: &Path) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(tool);
+    cmd.arg(glb).arg(fbx);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Could not run {}: {e}", tool.display()))?;
+    if !out.status.success() || !fbx.is_file() {
+        return Err(format!(
+            "FBX conversion failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
 fn dirs_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
@@ -37,23 +69,42 @@ pub fn run(
     package: &str,
     out: &Path,
 ) -> Result<Vec<String>, String> {
+    run_filter(
+        converter,
+        root,
+        package.rsplit('/').next().unwrap_or(package),
+        out,
+    )
+}
+
+/// Runs the converter on the packages `filter` selects: a package name, or a path suffix such as
+/// `Folder/MI_A` when the name alone isn't unique.
+pub fn run_filter(
+    converter: &Path,
+    root: &Path,
+    filter: &str,
+    out: &Path,
+) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
-    let name = package.rsplit('/').next().unwrap_or(package);
     // The converter writes some files relative to its working directory, so give it `out`.
-    let o = Command::new(converter)
-        .arg(root)
+    let mut cmd = Command::new(converter);
+    cmd.arg(root)
         .arg("--export-dir")
         .arg(out)
         .arg("--filter")
-        .arg(name)
-        .current_dir(out)
-        .output()
-        .map_err(|e| {
-            format!(
-                "Couldn't start the converter ({}): {e}",
-                converter.display()
-            )
-        })?;
+        .arg(filter)
+        .current_dir(out);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let o = cmd.output().map_err(|e| {
+        format!(
+            "Couldn't start the converter ({}): {e}",
+            converter.display()
+        )
+    })?;
     let text =
         String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr);
     if !o.status.success() {
@@ -69,6 +120,71 @@ pub fn run(
         .filter(|l| l.starts_with("threenative-") && l.contains("failure"))
         .map(str::to_string)
         .collect())
+}
+
+/// Which reader converts a mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// The CUE4Parse converter: meshes saved by Unreal 5.
+    Cue4Parse,
+    /// The Unreal 4 reader ([`ue4`]): meshes saved by Unreal 4.26 and 4.27.
+    Ue4Source,
+}
+
+/// The reader for a mesh saved by this engine version (`saved_by`, from its package header, e.g.
+/// "4.26.2"), or why there is none.
+///
+/// Packs sold as uncooked content keep each mesh's source geometry inside the `.uasset`. The
+/// CUE4Parse converter decodes the Unreal 5 layout of it; Unreal 4.26/4.27 wrote an older layout,
+/// which the Unreal 4 reader decodes. The Fab listing says nothing about this: packs made for
+/// Unreal 4 are re-labelled for newer engines, and one pack can mix both (an Unreal 4 mesh with a
+/// material re-saved by Unreal 5), so the choice is made per mesh. An unknown or unparsable version
+/// goes to the CUE4Parse converter, which reports for itself what it can't read.
+pub fn backend_for(saved_by: &str) -> Result<Backend, String> {
+    let mut parts = saved_by.split('.').map(|p| p.trim().parse::<u32>());
+    let (Some(Ok(major)), minor) = (parts.next(), parts.next()) else {
+        return Ok(Backend::Cue4Parse);
+    };
+    match (major, minor) {
+        (0, _) | (5.., _) => Ok(Backend::Cue4Parse),
+        (4, Some(Ok(26..))) => Ok(Backend::Ue4Source),
+        _ => Err(format!(
+            "it was saved by Unreal {saved_by}, and meshes saved before Unreal 4.26 use a source \
+             format none of the converters read"
+        )),
+    }
+}
+
+/// Why a mesh saved by `saved_by` can't be exported, or None when it can. `ue4_reader` says
+/// whether the Unreal 4 reader is installed. Telling the user before the download saves the wait
+/// and the disk.
+pub fn unsupported_source(saved_by: &str, ue4_reader: bool) -> Option<String> {
+    match backend_for(saved_by) {
+        Ok(Backend::Cue4Parse) => None,
+        Ok(Backend::Ue4Source) => (!ue4_reader).then(|| ue4::MISSING.to_string()),
+        Err(why) => Some(why),
+    }
+}
+
+/// The reason the converter gave for not producing `mesh`, from its
+/// `threenative-mesh-failure<TAB>name<TAB>reason` lines (as returned by [`run`]).
+pub fn mesh_failure(failures: &[String], mesh: &str) -> Option<String> {
+    failures.iter().find_map(|l| {
+        let mut parts = l.splitn(3, '\t');
+        (parts.next() == Some("threenative-mesh-failure")
+            && parts.next().is_some_and(|n| n.eq_ignore_ascii_case(mesh)))
+        .then(|| parts.next().map(|r| friendly_reason(r.trim())))
+        .flatten()
+    })
+}
+
+/// The converter's wording is for developers; translate the reasons users actually hit.
+fn friendly_reason(reason: &str) -> String {
+    if reason.starts_with("legacy LOD0 requires a positive cached triangle count") {
+        "its source geometry is in an older Unreal 4 format that the converter can't read".into()
+    } else {
+        reason.to_string()
+    }
 }
 
 /// One texture parameter of an Unreal material: the texture's object name and the parameter's.
@@ -298,6 +414,62 @@ ScalarParameterValues[0] =
         d.extend(b"JSON");
         d.extend(json);
         d
+    }
+
+    #[test]
+    fn each_mesh_goes_to_the_reader_for_its_engine() {
+        for v in ["5.0.0", "5.1.1", "5.3.2", "5.8.0", "6.0.0"] {
+            assert_eq!(backend_for(v), Ok(Backend::Cue4Parse), "{v}");
+        }
+        for v in ["4.26.0", "4.26.2", "4.27.2"] {
+            assert_eq!(backend_for(v), Ok(Backend::Ue4Source), "{v}");
+        }
+        for v in ["4.25.4", "4.18.0", "4"] {
+            let why = backend_for(v).unwrap_err();
+            assert!(why.contains(v) && why.contains("4.26"), "{why}");
+        }
+        // Unknown or unparsable versions aren't guessed at: the converter reports for itself.
+        for odd in ["", "0.0.0", "x.y.z", "-1.2.3"] {
+            assert_eq!(backend_for(odd), Ok(Backend::Cue4Parse), "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn unreal_4_meshes_are_refused_up_front_only_without_the_reader() {
+        assert_eq!(unsupported_source("4.26.2", true), None);
+        assert!(
+            unsupported_source("4.26.2", false)
+                .unwrap()
+                .contains("Python 3.10")
+        );
+        assert!(
+            unsupported_source("4.25.0", true)
+                .unwrap()
+                .contains("4.25.0")
+        );
+        assert_eq!(unsupported_source("5.1.1", false), None);
+    }
+
+    #[test]
+    fn finds_the_converters_reason_for_one_mesh() {
+        let failures = vec![
+            "threenative-texture-failure\tTX_A\tcould not decode".to_string(),
+            "threenative-mesh-failure\tSM_Other\tsome other reason".to_string(),
+            "threenative-mesh-failure\tSM_Hangar\tlegacy LOD0 requires a positive cached triangle count\r"
+                .to_string(),
+        ];
+        let why = mesh_failure(&failures, "SM_Hangar").unwrap();
+        assert!(why.contains("older Unreal 4 format"), "{why}");
+        assert!(!why.contains('\r'));
+        // Reasons without a translation pass through; names match case-insensitively; a
+        // texture failure with the same name is not a mesh failure.
+        assert_eq!(
+            mesh_failure(&failures, "sm_other").as_deref(),
+            Some("some other reason")
+        );
+        assert_eq!(mesh_failure(&failures, "TX_A"), None);
+        assert_eq!(mesh_failure(&failures, "SM_Missing"), None);
+        assert_eq!(mesh_failure(&[], "SM_Hangar"), None);
     }
 
     #[test]

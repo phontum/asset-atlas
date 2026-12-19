@@ -200,14 +200,14 @@ dialog.pack > p { padding: 0 16px; }
 .pack-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 380px; border-top: 1px solid var(--line); }
 .pack-list { overflow: auto; padding: 4px 0; }
 .pack-row {
-  display: grid; grid-template-columns: 24px 44px 1fr 130px 80px 20px; align-items: center; gap: 8px;
+  display: grid; grid-template-columns: 24px 44px 1fr 130px 80px 56px; align-items: center; gap: 8px;
   padding: 3px 12px; cursor: pointer;
 }
 .pack-row:hover { background: var(--row-hover); }
 .pack-row.on { background: var(--badge-bg); }
 .pack-row .thumb { width: 40px; height: 40px; border-radius: 4px; background: var(--bg); overflow: hidden; }
 .pack-row .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
-.pack-row .check { color: var(--good); text-align: center; }
+.pack-row .link { padding: 2px 6px; }
 .pack-name { display: flex; flex-direction: column; min-width: 0; }
 .pack-name > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pack-list .more { margin: 8px 12px; }
@@ -218,6 +218,8 @@ dialog.pack > p { padding: 0 16px; }
 .pack-picked .x { border: none; background: none; color: inherit; padding: 0 4px; cursor: pointer; }
 .pack-plan { margin: 12px 0 8px; }
 .pack-plan .big { font-size: 20px; font-weight: 600; }
+.pack-warn { border-left: 3px solid var(--warn); padding: 2px 10px; margin: 6px 0 10px; }
+.pack-warn p { margin: 4px 0; }
 .pack-side .row { display: flex; gap: 8px; margin: 8px 0 12px; }
 .pack-deps { margin: 6px 0; }
 .pack-deps summary { cursor: pointer; font-size: 13px; padding: 2px 0; }
@@ -229,3 +231,5 @@ dialog.pack > p { padding: 0 16px; }
 .pack-foot .limit { width: 80px; }
 .pack-foot .spacer { flex: 1; }
 .warn { color: var(--warn); }
+.formats { display: flex; flex-direction: column; gap: 6px; margin: 0 0 12px; }
+.formats .fmt { cursor: pointer; }
