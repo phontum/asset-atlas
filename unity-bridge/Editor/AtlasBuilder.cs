@@ -47,7 +47,7 @@ namespace AssetAtlas.Bridge
             var lods = m.lods.Select(f => AssetDatabase.LoadAssetAtPath<GameObject>(root + f)).ToArray();
             if (lods.Any(l => l == null))
             {
-                Debug.LogWarning($"Asset Atlas: {m.name} has meshes Unity hasn't imported as models. GLB import needs the glTFast package (com.unity.cloud.gltfast).");
+                Debug.LogWarning($"Asset Atlas: {m.name} has meshes Unity hasn't imported as models yet. GLB import needs the glTFast package (com.unity.cloud.gltfast); FBX imports natively.");
                 return null;
             }
 

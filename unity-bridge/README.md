@@ -3,7 +3,8 @@
 This is an editor-only Unity package. Asset Atlas copies it into a project's `Packages/` folder when
 it exports a mesh. The export folder (`Assets/AssetAtlas/Fab/<Pack>/<Mesh>/`) contains:
 
-- `Meshes/<Mesh>.glb`, plus `<Mesh>_LOD<n>.glb` when the mesh has extra LODs.
+- `Meshes/<Mesh>.glb` or `Meshes/<Mesh>.fbx` (the export's chosen format), plus `<Mesh>_LOD<n>` files
+  when the mesh has extra LODs.
 - `Textures/*.png`. Base color is sRGB. Normal maps are already OpenGL style (green up). Mask maps
   are linear: R metallic, G occlusion, B detail mask, A smoothness.
 - `<Mesh>.atlas.json`, which names each material slot's maps and each texture's kind.
@@ -21,7 +22,7 @@ When these files are imported, the bridge does three things:
 To run steps 2 and 3 again, right-click the `.atlas.json` file and choose **Asset Atlas → Rebuild
 Materials and Prefab**.
 
-GLB files are imported by Unity's [glTFast](https://docs.unity3d.com/Packages/com.unity.cloud.gltfast@6.22/manual/index.html)
+FBX files are imported by Unity itself. GLB files are imported by Unity's [glTFast](https://docs.unity3d.com/Packages/com.unity.cloud.gltfast@6.22/manual/index.html)
 (`com.unity.cloud.gltfast`, Apache-2.0). This package depends on it, so the Package Manager installs it.
 
 MIT License, like Asset Atlas.

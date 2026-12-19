@@ -146,11 +146,19 @@ export interface DepRow {
   root: boolean;
 }
 
+/** A selected static mesh the converter can't read (so it can't be exported to Unity), and why. */
+export interface BlockedMesh {
+  path: string;
+  name: string;
+  reason: string;
+}
+
 export interface DepView {
   rows: DepRow[];
   external: string[];
   skipped: string[];
   failed: string[];
+  blocked: BlockedMesh[];
   plan: DownloadPlan;
   headerBytes: number;
 }
@@ -162,6 +170,16 @@ export interface PackJob {
   unityProject?: string | null;
   unityName?: string | null;
   pipeline?: "auto" | "hdrp" | "urp" | "builtin" | null;
+  /** Mesh file format; GLB when left out. */
+  format?: "glb" | "fbx" | null;
+}
+
+export interface ConverterStatus {
+  path: string | null;
+  /** Whether glb2fbx is installed next to the converter (FBX export). */
+  fbx: boolean;
+  /** Whether the Unreal 4 reader is installed next to the converter (meshes saved by Unreal 4.26/4.27). */
+  ue4: boolean;
 }
 
 export interface CacheUsage {
@@ -309,8 +327,13 @@ export const api = {
   packCacheUsage: () => invoke<CacheUsage>("pack_cache_usage"),
   packCacheSetLimit: (mb: number) => invoke<CacheUsage>("pack_cache_set_limit", { mb }),
   packCacheClear: (what: "chunks" | "all", busy: boolean) => invoke<CacheUsage>("pack_cache_clear", { what, busy }),
-  converterStatus: () => invoke<{ path: string | null }>("converter_status"),
-  setConverter: (path: string) => invoke<{ path: string | null }>("set_converter", { path }),
+  converterStatus: () => invoke<ConverterStatus>("converter_status"),
+  setConverter: (path: string) => invoke<ConverterStatus>("set_converter", { path }),
+  /** Shows a downloaded pack file, the pack's cache folder (`path` ""), or the whole cache (`artifact` ""). */
+  packReveal: (artifact: string, path: string) => invoke<void>("pack_reveal", { artifact, path }),
+  packRevealJob: (key: string) => invoke<void>("pack_reveal_job", { key }),
+  revealDownload: (assetId: string, title: string, engineVersion: string) =>
+    invoke<void>("reveal_download", { assetId, title, engineVersion }),
   installConverter: () => invoke<boolean>("install_converter"),
   addProject: (path: string) => invoke<UeProject>("add_project", { path }),
   checkAddToProject: (assetIds: string[], projectPath: string, preferred: Record<string, string>) =>

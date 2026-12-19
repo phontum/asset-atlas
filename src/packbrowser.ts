@@ -3,6 +3,7 @@
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   api,
+  type BlockedMesh,
   type CacheUsage,
   type DepView,
   type LibraryItem,
@@ -246,11 +247,18 @@ export async function openPackBrowser(item: LibraryItem, engine: string, artifac
       ),
       el("span", { className: "muted small", textContent: KIND_LABEL[f.kind] }),
       el("span", { className: "num small", textContent: fmtBytes(f.size) }),
-      el("span", {
-        className: "check",
-        textContent: staged.has(f.path) ? "✔" : "",
-        title: staged.has(f.path) ? "Already downloaded to the pack cache" : "",
-      }),
+      staged.has(f.path)
+        ? el("button", {
+            className: "link small",
+            textContent: "Open",
+            title: "Downloaded. Show this file in the file manager",
+            onclick: (e: MouseEvent) => {
+              // The row is a label: don't toggle its checkbox.
+              e.preventDefault();
+              api.packReveal(pack.artifact, f.path).catch((err) => ctx.toast(String(err)));
+            },
+          })
+        : el("span"),
     );
   }
 
@@ -382,6 +390,8 @@ export async function openPackBrowser(item: LibraryItem, engine: string, artifac
     else if (depsError) parts.push(el("p", { className: "error", textContent: depsError }));
     else if (deps) {
       const p = deps.plan;
+      const blocked = new Set(deps.blocked.map((b) => b.path));
+      const exportable = meshes.filter((m) => !blocked.has(m));
       const share = (100 * (p.downloadBytes + p.cachedBytes)) / Math.max(1, p.packDownloadBytes);
       parts.push(
         el(
@@ -404,18 +414,49 @@ export async function openPackBrowser(item: LibraryItem, engine: string, artifac
           el("button", {
             className: "primary",
             textContent: "Export to Unity…",
-            disabled: !meshes.length,
-            title: meshes.length ? "" : "Select at least one static mesh to export",
+            disabled: !exportable.length,
+            title: !meshes.length
+              ? "Select at least one static mesh to export"
+              : !exportable.length
+                ? "None of the selected meshes can be exported (see below)"
+                : "",
             onclick: () => void exportUnity(),
           }),
         ),
-        depList(),
       );
+      if (deps.blocked.length) parts.push(blockedNote(deps.blocked, exportable.length));
+      parts.push(depList());
       if (deps.skipped.length) parts.push(detailsList(`Left out: material graph internals (${deps.skipped.length})`, deps.skipped));
       if (deps.external.length) parts.push(detailsList(`Engine content, not in the pack (${deps.external.length})`, deps.external));
       if (deps.failed.length) parts.push(detailsList(`Could not read (${deps.failed.length})`, deps.failed, "error"));
     }
     side.replaceChildren(...parts.filter((n): n is Node => n !== null));
+  }
+
+  /** Why some selected meshes can't go to Unity, so it isn't a surprise after the download. */
+  function blockedNote(blocked: BlockedMesh[], exportable: number): HTMLElement {
+    const reasons = [...new Set(blocked.map((b) => b.reason))];
+    return el(
+      "div",
+      { className: "pack-warn" },
+      el("p", {
+        className: "small",
+        textContent: exportable
+          ? `${blocked.length} selected mesh${blocked.length === 1 ? "" : "es"} can't be exported to Unity and will be skipped; the other ${exportable} can. Downloading still works for all of them.`
+          : `${blocked.length === 1 ? "This mesh" : "These meshes"} can't be exported to Unity. Downloading the files still works.`,
+      }),
+      ...reasons.map((r) =>
+        el(
+          "p",
+          { className: "muted small" },
+          `${blocked
+            .filter((b) => b.reason === r)
+            .map((b) => b.name)
+            .slice(0, 4)
+            .join(", ")}${blocked.filter((b) => b.reason === r).length > 4 ? ` and ${blocked.filter((b) => b.reason === r).length - 4} more` : ""}: ${r}`,
+        ),
+      ),
+    );
   }
 
   function depList(): HTMLElement {
@@ -450,7 +491,7 @@ export async function openPackBrowser(item: LibraryItem, engine: string, artifac
   }
 
   // ───── jobs ─────
-  async function start(project: UeProject | null, pipeline?: string) {
+  async function start(project: UeProject | null, pipeline?: string, format?: "glb" | "fbx") {
     try {
       await api.packStart({
         artifact: pack.artifact,
@@ -459,6 +500,7 @@ export async function openPackBrowser(item: LibraryItem, engine: string, artifac
         unityProject: project?.dir ?? null,
         unityName: project?.name ?? null,
         pipeline: (pipeline as "auto") ?? null,
+        format: format ?? null,
       });
       ctx.toast(project ? `Export to ${project.name} added to the queue.` : "Download added to the queue.");
     } catch (e) {
@@ -470,12 +512,37 @@ export async function openPackBrowser(item: LibraryItem, engine: string, artifac
     if (!(await ensureConverter())) return;
     const project = await ctx.pickProject(["unity"]);
     if (!project) return;
+    const status = await api.converterStatus();
+    const saved = localStorage.getItem("packFormat") === "fbx" && status.fbx ? "fbx" : "glb";
+    const radio = (value: "glb" | "fbx", label: string, hint: string, disabled = false) => {
+      const input = el("input", { type: "radio", name: "packFormat", value, checked: value === saved, disabled });
+      return el(
+        "label",
+        { className: disabled ? "fmt muted" : "fmt" },
+        input,
+        ` ${label} `,
+        el("span", { className: "muted small", textContent: hint }),
+      );
+    };
+    const formats = el(
+      "div",
+      { className: "formats" },
+      radio("glb", "GLB", "smaller files; Unity imports it with glTFast, which the bridge installs"),
+      radio(
+        "fbx",
+        "FBX",
+        status.fbx ? "Unity imports it natively" : "needs FBX support: use \"Add FBX support\" in the pack browser's footer",
+        !status.fbx,
+      ),
+    );
     const pipeline = await ctx.ask(
       `Export to ${project.name}`,
       [
         el("p", {
-          textContent: `Meshes go to Assets/AssetAtlas/Fab/<pack>/<mesh>/ as GLB with PNG textures. A small editor package (com.assetatlas.bridge, which uses glTFast) builds the materials and a prefab when Unity imports them.`,
+          textContent: `Meshes go to Assets/AssetAtlas/Fab/<pack>/<mesh>/ with PNG textures. A small editor package (com.assetatlas.bridge) builds the materials and a prefab when Unity imports them.`,
         }),
+        el("p", { textContent: "Mesh format:" }),
+        formats,
         el("p", {
           className: "muted small",
           textContent:
@@ -491,7 +558,10 @@ export async function openPackBrowser(item: LibraryItem, engine: string, artifac
         { label: "Detect", value: "auto", primary: true },
       ],
     );
-    if (pipeline) await start(project, pipeline);
+    if (!pipeline) return;
+    const format = (formats.querySelector<HTMLInputElement>("input:checked")?.value ?? "glb") as "glb" | "fbx";
+    localStorage.setItem("packFormat", format);
+    await start(project, pipeline, format);
   }
 
   async function ensureConverter(): Promise<boolean> {
@@ -536,8 +606,14 @@ export async function openPackBrowser(item: LibraryItem, engine: string, artifac
   async function drawFoot() {
     let usage: CacheUsage;
     let conv: string | null;
+    let fbx: boolean;
+    let ue4: boolean;
     try {
-      [usage, conv] = await Promise.all([api.packCacheUsage(), api.converterStatus().then((c) => c.path)]);
+      const [u, st] = await Promise.all([api.packCacheUsage(), api.converterStatus()]);
+      usage = u;
+      conv = st.path;
+      fbx = st.fbx;
+      ue4 = st.ue4;
     } catch {
       return;
     }
@@ -588,6 +664,11 @@ export async function openPackBrowser(item: LibraryItem, engine: string, artifac
       ),
       limit,
       el("span", { className: "muted small", textContent: " MB" }),
+      el("button", {
+        textContent: "Open folder",
+        title: "Show this pack's downloaded files in the file manager",
+        onclick: () => api.packReveal(pack.artifact, "").catch((e) => ctx.toast(String(e))),
+      }),
       el("button", { textContent: "Clear chunks", onclick: clear("chunks") }),
       el("button", { textContent: "Clear all", onclick: clear("all") }),
       el("span", { className: "spacer" }),
@@ -597,6 +678,27 @@ export async function openPackBrowser(item: LibraryItem, engine: string, artifac
         title: conv ?? "Needed to export to Unity",
       }),
       conv ? "" : el("button", { textContent: "Install…", onclick: () => void ensureConverter() }),
+      conv && !fbx
+        ? el("button", {
+            textContent: "Add FBX support",
+            title: "Builds glb2fbx next to the converter (needs Node.js and the .NET 10 SDK)",
+            onclick: async () => {
+              await api.installConverter();
+              ctx.toast("Building FBX support; it shows in the queue.");
+            },
+          })
+        : "",
+      conv && !ue4
+        ? el("button", {
+            textContent: "Add Unreal 4 support",
+            title:
+              "Installs a reader for meshes saved by Unreal 4.26/4.27 (uasset2blend, MIT) next to the converter. Needs Python 3.10 or newer.",
+            onclick: async () => {
+              await api.installConverter();
+              ctx.toast("Adding Unreal 4 support; it shows in the queue. If Python 3.10+ isn't installed, install it first.");
+            },
+          })
+        : "",
     );
   }
 

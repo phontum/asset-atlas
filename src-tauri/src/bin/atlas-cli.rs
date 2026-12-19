@@ -7,7 +7,7 @@
 //! atlas-cli files <asset> [<search words>] [--kind texture|staticMesh|…]
 //! atlas-cli deps  <asset> <package-or-path>… [--full [--soft]] [--thumbs]
 //! atlas-cli fetch <asset> <package-or-path>… [--full [--soft]] [--out <folder>]
-//! atlas-cli export-unity <asset> <mesh>… --project <Unity project> [--pipeline auto|hdrp|urp|builtin]
+//! atlas-cli export-unity <asset> <mesh>… --project <Unity project> [--pipeline auto|hdrp|urp|builtin] [--format glb|fbx]
 //! atlas-cli cache [--limit-mb <n>]
 //! ```
 //! `<asset>` is an asset id or words from the title that match exactly one library entry.
@@ -321,6 +321,7 @@ async fn export_unity(
     opts: &deps::ResolveOpts,
     project: PathBuf,
     pipeline: String,
+    format: &str,
 ) -> Res<()> {
     let converter = convert::converter_path().ok_or(
         "No converter found. Build it with `node tools/ue-convert/build.mjs` or set ATLAS_UE_CONVERT.",
@@ -328,6 +329,7 @@ async fn export_unity(
     let staged = fetch(ctx, asset, roots, opts, None).await?;
     let bridge = unity::install_bridge(&project)?;
     println!("Bridge package: {}", bridge.display());
+    let mut failed: Vec<(String, String)> = Vec::new();
     for r in roots {
         let name = r
             .rsplit('/')
@@ -342,12 +344,26 @@ async fn export_unity(
             .find(|k| k.rsplit('/').next() == Some(name.as_str()))
             .cloned()
             .ok_or(format!("{name} is not in the fetched closure"))?;
+        let node = &staged.closure.nodes[&package];
+        let backend = match convert::backend_for(&node.header.saved_by) {
+            Ok(b) => b,
+            Err(why) => {
+                println!("Skipped {name}: {why}");
+                failed.push((name, why));
+                continue;
+            }
+        };
         let out = ops::converted_dir(&ctx.data, &staged.artifact, &staged.build, &name);
         let started = std::time::Instant::now();
+        let mesh = ops::MeshSource {
+            package: &package,
+            path: &node.path,
+            backend,
+        };
         let done = ops::convert_and_export(
             &converter,
             &staged.folder,
-            &package,
+            &mesh,
             &out,
             &unity::ExportOpts {
                 project: project.clone(),
@@ -356,8 +372,18 @@ async fn export_unity(
                 package: package.clone(),
                 artifact: staged.artifact.clone(),
                 build: ops::build_folder(&staged.build),
+                format: ops::mesh_format(&converter, format)?,
             },
-        )?;
+        );
+        let done = match done {
+            Ok(done) => done,
+            Err(e) => {
+                let why = ops::mesh_error_reason(&name, &e).to_string();
+                println!("Failed {name}: {why}");
+                failed.push((name, why));
+                continue;
+            }
+        };
         let (mesh, rep) = (&done.mesh, &done.report);
         println!(
             "Converted {name} in {:.1}s: {} LOD(s), {} material slot(s).",
@@ -382,7 +408,11 @@ async fn export_unity(
         "Switch to the Unity Editor to import. The bridge builds the materials and prefab; \
          GLB import uses glTFast (com.unity.cloud.gltfast), which the bridge package depends on."
     );
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(ops::summarize_failures(&failed))
+    }
 }
 
 async fn run(mut args: Vec<String>) -> Res<()> {
@@ -498,10 +528,11 @@ async fn run(mut args: Vec<String>) -> Res<()> {
             if !["auto", "hdrp", "urp", "builtin"].contains(&pipeline.as_str()) {
                 return Err("--pipeline is auto, hdrp, urp or builtin".into());
             }
+            let format = take_opt(&mut args, "--format").unwrap_or_else(|| "glb".into());
             let (asset, roots) = args
                 .split_first()
                 .ok_or("export-unity <asset> <mesh>… --project <folder>")?;
-            export_unity(&ctx, asset, roots, &opts, PathBuf::from(project), pipeline).await
+            export_unity(&ctx, asset, roots, &opts, PathBuf::from(project), pipeline, &format).await
         }
         "cache" => {
             let dir = ctx.chunk_dir();

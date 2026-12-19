@@ -32,7 +32,7 @@ const BRIDGE: &[(&str, &str)] = &[
 ];
 pub const BRIDGE_PACKAGE: &str = "com.assetatlas.bridge";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ExportOpts {
     /// The Unity project's root folder (holds `Assets` and `ProjectSettings`).
     pub project: PathBuf,
@@ -42,6 +42,27 @@ pub struct ExportOpts {
     pub package: String,
     pub artifact: String,
     pub build: String,
+    /// File format for the meshes.
+    pub format: MeshFormat,
+}
+
+/// How meshes are written into the project.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub enum MeshFormat {
+    /// As converted; Unity imports it with glTFast.
+    #[default]
+    Glb,
+    /// Converted with the given glb2fbx tool; Unity imports it natively.
+    Fbx { tool: PathBuf },
+}
+
+impl MeshFormat {
+    pub fn ext(&self) -> &'static str {
+        match self {
+            MeshFormat::Glb => "glb",
+            MeshFormat::Fbx { .. } => "fbx",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -147,14 +168,31 @@ pub fn export(mesh: &ConvertedMesh, o: &ExportOpts) -> Result<ExportReport, Stri
         Ok(())
     };
 
+    let ext = o.format.ext();
     let mut lods = Vec::new();
     for (i, src) in mesh.lods.iter().enumerate() {
-        let rel = if i == 0 {
-            format!("Meshes/{}.glb", mesh.name)
+        let stem = if i == 0 {
+            format!("Meshes/{}", mesh.name)
         } else {
-            format!("Meshes/{}_LOD{i}.glb", mesh.name)
+            format!("Meshes/{}_LOD{i}", mesh.name)
         };
-        copy(src, &rel, &mut rep)?;
+        // A re-export in the other format replaces the old mesh rather than importing both.
+        for other in ["glb", "fbx"].into_iter().filter(|e| *e != ext) {
+            let old = dir.join(format!("{stem}.{other}"));
+            if old.exists() {
+                std::fs::remove_file(&old).map_err(|e| e.to_string())?;
+                let _ = std::fs::remove_file(dir.join(format!("{stem}.{other}.meta")));
+            }
+        }
+        let rel = format!("{stem}.{ext}");
+        match &o.format {
+            MeshFormat::Glb => copy(src, &rel, &mut rep)?,
+            MeshFormat::Fbx { tool } => {
+                let dst = dir.join(&rel);
+                crate::convert::glb_to_fbx(tool, src, &dst)?;
+                rep.files.push(dst);
+            }
+        }
         lods.push(rel);
     }
 
@@ -319,6 +357,7 @@ mod tests {
             package: "/Game/SM_A".into(),
             artifact: "Art".into(),
             build: "1".into(),
+            ..Default::default()
         };
         let rep = export(&mesh, &o).unwrap();
         let dir = proj.join("Assets/AssetAtlas/Fab/MyPack/SM_A");
